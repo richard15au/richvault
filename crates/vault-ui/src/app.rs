@@ -50,6 +50,8 @@ enum ActiveView {
 }
 
 enum PendingConfirmAction {
+    TrashSecret { id: String, key: String },
+    TrashAccount { id: String, service: String },
     RemoveTotp(AccountEntry),
     PurgeSecret { id: String, key: String },
     PurgeAccount { id: String, service: String },
@@ -1187,6 +1189,20 @@ impl RichVaultApp {
         };
 
         let (title, body, confirm_label) = match action {
+            PendingConfirmAction::TrashSecret { key, .. } => (
+                "Confirm Move to Trash",
+                format!(
+                    "Are you sure you want to move secret '{key}' to Trash?\n\nYou can still restore it from Trash later."
+                ),
+                "Yes, Move to Trash",
+            ),
+            PendingConfirmAction::TrashAccount { service, .. } => (
+                "Confirm Move to Trash",
+                format!(
+                    "Are you sure you want to move account '{service}' to Trash?\n\nYou can still restore it from Trash later."
+                ),
+                "Yes, Move to Trash",
+            ),
             PendingConfirmAction::RemoveTotp(acct) => {
                 let msg = if acct.password.is_empty() {
                     format!(
@@ -1263,6 +1279,20 @@ impl RichVaultApp {
                 let mut mutated = false;
                 if let Some(store) = &self.store {
                     match act {
+                        PendingConfirmAction::TrashSecret { id, .. } => {
+                            if store.soft_delete(&id).is_ok() {
+                                self.status_toast =
+                                    Some("Moved secret to Trash (soft-deleted)".into());
+                                mutated = true;
+                            }
+                        }
+                        PendingConfirmAction::TrashAccount { id, .. } => {
+                            if store.soft_delete_account(&id).is_ok() {
+                                self.status_toast =
+                                    Some("Moved account to Trash (soft-deleted)".into());
+                                mutated = true;
+                            }
+                        }
                         PendingConfirmAction::RemoveTotp(acct) => {
                             if acct.password.is_empty() {
                                 let _ = store.soft_delete_account(&acct.id);
@@ -1357,7 +1387,7 @@ impl RichVaultApp {
             return;
         }
 
-        let mut soft_delete_id: Option<String> = None;
+        let mut soft_delete_secret: Option<(String, String)> = None;
 
         egui::ScrollArea::both().show(ui, |ui| {
             egui::Grid::new("vercel_env_table")
@@ -1464,7 +1494,7 @@ impl RichVaultApp {
                                 .small_button(RichText::new("Trash").color(ACCENT_RED))
                                 .clicked()
                             {
-                                soft_delete_id = Some(entry.id.clone());
+                                soft_delete_secret = Some((entry.id.clone(), entry.key.clone()));
                             }
                         });
                         ui.end_row();
@@ -1472,13 +1502,8 @@ impl RichVaultApp {
                 });
         });
 
-        if let Some(id) = soft_delete_id {
-            if let Some(store) = &self.store {
-                if store.soft_delete(&id).is_ok() {
-                    self.status_toast = Some("Moved secret to Trash (soft-deleted)".into());
-                    self.refresh_cache();
-                }
-            }
+        if let Some((id, key)) = soft_delete_secret {
+            self.pending_confirm = Some(PendingConfirmAction::TrashSecret { id, key });
         }
     }
 
@@ -1511,7 +1536,7 @@ impl RichVaultApp {
             return;
         }
 
-        let mut soft_delete_id: Option<String> = None;
+        let mut soft_delete_secret: Option<(String, String)> = None;
 
         let now_secs = Utc::now().timestamp().max(0) as u64;
 
@@ -1617,7 +1642,7 @@ impl RichVaultApp {
                                 .small_button(RichText::new("Trash").color(ACCENT_RED))
                                 .clicked()
                             {
-                                soft_delete_id = Some(acct.id.clone());
+                                soft_delete_secret = Some((acct.id.clone(), acct.service.clone()));
                             }
                         });
                         ui.end_row();
@@ -1625,13 +1650,8 @@ impl RichVaultApp {
                 });
         });
 
-        if let Some(id) = soft_delete_id {
-            if let Some(store) = &self.store {
-                if store.soft_delete_account(&id).is_ok() {
-                    self.status_toast = Some("Moved account to Trash (soft-deleted)".into());
-                    self.refresh_cache();
-                }
-            }
+        if let Some((id, service)) = soft_delete_secret {
+            self.pending_confirm = Some(PendingConfirmAction::TrashAccount { id, service });
         }
     }
 
