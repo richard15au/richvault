@@ -42,6 +42,9 @@ pub struct SyncConfig {
     /// Auto-lock immediately on Windows session lock (Win+L).
     #[serde(default = "default_true")]
     pub lock_on_win_l: bool,
+    /// Hide RichVault from screenshots / screen capture (OFF by default).
+    #[serde(default)]
+    pub screen_shield_enabled: bool,
 }
 
 impl Default for SyncConfig {
@@ -54,6 +57,7 @@ impl Default for SyncConfig {
             face_check_mins: default_face_mins(),
             idle_lock_mins: default_idle_mins(),
             lock_on_win_l: true,
+            screen_shield_enabled: false,
         }
     }
 }

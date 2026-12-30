@@ -136,6 +136,8 @@ impl SecuritySettingsModal {
                         };
                         if ui.checkbox(screen_shield_enabled, shield_lbl).changed() {
                             set_screen_capture_protection(*screen_shield_enabled);
+                            sync_cfg.screen_shield_enabled = *screen_shield_enabled;
+                            sync_cfg.save(sync_cfg_path);
                         }
                     });
 

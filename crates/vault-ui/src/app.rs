@@ -49,6 +49,13 @@ enum ActiveView {
     Trash,
 }
 
+enum PendingConfirmAction {
+    RemoveTotp(AccountEntry),
+    PurgeSecret { id: String, key: String },
+    PurgeAccount { id: String, service: String },
+    EmptyTrash { count: usize },
+}
+
 pub struct RichVaultApp {
     vault_path: PathBuf,
     hello_key_path: PathBuf,
@@ -112,6 +119,7 @@ pub struct RichVaultApp {
     smart_paste: SmartPasteState,
     palette: CommandPaletteState,
     ai_drawer: AiDrawerState,
+    pending_confirm: Option<PendingConfirmAction>,
 }
 
 impl RichVaultApp {
@@ -142,6 +150,7 @@ impl RichVaultApp {
         let vault_has_recovery = VaultStore::has_recovery_key(&vault_path).unwrap_or(false);
         let tray_rx = start_system_tray(sync_cfg.hotkey.clone());
         let autostart_enabled = is_autostart_enabled();
+        let screen_shield_enabled = sync_cfg.screen_shield_enabled;
 
         Self {
             vault_path,
@@ -178,7 +187,7 @@ impl RichVaultApp {
             search_query: String::new(),
             status_toast: None,
             clipboard_clear_at: None,
-            screen_shield_enabled: true,
+            screen_shield_enabled,
             screen_shield_applied: false,
             initial_centered: false,
             autostart_enabled,
@@ -195,6 +204,7 @@ impl RichVaultApp {
             smart_paste: SmartPasteState::default(),
             palette: CommandPaletteState::default(),
             ai_drawer: AiDrawerState::default(),
+            pending_confirm: None,
         }
     }
 
@@ -256,6 +266,7 @@ impl RichVaultApp {
         self.zeroize_cached_secrets();
         self.ai_drawer.unload_on_lock();
         self.recovery_mode = false;
+        self.pending_confirm = None;
     }
 
     fn maybe_auto_sync_cloud(&mut self) {
@@ -1165,6 +1176,149 @@ impl RichVaultApp {
         {
             self.copy_secret_with_timer(ctx, text, toast);
         }
+
+        // Destructive action confirmation popup (2FA Remove / Trash Purge / Empty Trash)
+        self.show_confirm_modal(ctx);
+    }
+
+    fn show_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.pending_confirm.as_ref() else {
+            return;
+        };
+
+        let (title, body, confirm_label) = match action {
+            PendingConfirmAction::RemoveTotp(acct) => {
+                let msg = if acct.password.is_empty() {
+                    format!(
+                        "Are you sure you want to delete the 2FA code for '{}'?\n\nIt will be moved to Trash.",
+                        acct.service
+                    )
+                } else {
+                    format!(
+                        "Are you sure you want to remove the 2FA code from '{}'?\n\nYour saved login password will be kept.",
+                        acct.service
+                    )
+                };
+                ("Confirm Remove 2FA", msg, "Yes, Delete")
+            }
+            PendingConfirmAction::PurgeSecret { key, .. } => (
+                "Confirm Permanent Delete",
+                format!(
+                    "Are you sure you want to permanently delete secret '{key}'?\n\nThis cannot be undone."
+                ),
+                "Yes, Purge Permanently",
+            ),
+            PendingConfirmAction::PurgeAccount { service, .. } => (
+                "Confirm Permanent Delete",
+                format!(
+                    "Are you sure you want to permanently delete '{service}'?\n\nThis cannot be undone."
+                ),
+                "Yes, Purge Permanently",
+            ),
+            PendingConfirmAction::EmptyTrash { count } => (
+                "Confirm Empty Trash",
+                format!(
+                    "Are you sure you want to permanently delete all {count} item(s) in Trash?\n\nThis cannot be undone."
+                ),
+                "Yes, Empty Trash",
+            ),
+        };
+
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let mut open = true;
+
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([390.0, 120.0])
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.label(body);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(RichText::new(confirm_label).color(ACCENT_RED).strong())
+                            .clicked()
+                        {
+                            confirmed = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancelled = true;
+                        }
+                    });
+                });
+            });
+
+        if !open || cancelled {
+            self.pending_confirm = None;
+            return;
+        }
+
+        if confirmed {
+            if let Some(act) = self.pending_confirm.take() {
+                let mut mutated = false;
+                if let Some(store) = &self.store {
+                    match act {
+                        PendingConfirmAction::RemoveTotp(acct) => {
+                            if acct.password.is_empty() {
+                                let _ = store.soft_delete_account(&acct.id);
+                                self.status_toast = Some(format!(
+                                    "Removed 2FA '{}' (moved to Trash)",
+                                    acct.service
+                                ));
+                            } else {
+                                let _ = store.update_account(
+                                    &acct.id,
+                                    AccountUpdate {
+                                        service: acct.service.clone(),
+                                        username: acct.username,
+                                        password: acct.password,
+                                        url: acct.url,
+                                        totp_secret: String::new(),
+                                        notes: acct.notes,
+                                        tags: acct.tags,
+                                    },
+                                );
+                                self.status_toast = Some(format!(
+                                    "Removed 2FA code from '{}' (login password kept)",
+                                    acct.service
+                                ));
+                            }
+                            mutated = true;
+                        }
+                        PendingConfirmAction::PurgeSecret { id, .. } => {
+                            let _ = store.purge_entry(&id);
+                            self.status_toast = Some("Permanently purged secret".into());
+                            mutated = true;
+                        }
+                        PendingConfirmAction::PurgeAccount { id, .. } => {
+                            let _ = store.purge_account(&id);
+                            self.status_toast = Some("Permanently purged account".into());
+                            mutated = true;
+                        }
+                        PendingConfirmAction::EmptyTrash { .. } => {
+                            let mut purged = store.empty_trash().unwrap_or(0);
+                            for acct in &self.trash_accounts {
+                                if store.purge_account(&acct.id).is_ok() {
+                                    purged += 1;
+                                }
+                            }
+                            self.status_toast =
+                                Some(format!("Permanently purged {purged} item(s)"));
+                            mutated = true;
+                        }
+                    }
+                }
+                if mutated {
+                    self.refresh_cache();
+                    self.maybe_auto_sync_cloud();
+                }
+            }
+        }
     }
 
     fn show_secrets_table(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -1611,36 +1765,7 @@ impl RichVaultApp {
         });
 
         if let Some(acct) = remove_totp_acct {
-            if let Some(store) = &self.store {
-                if acct.password.is_empty() {
-                    // 2FA-only entry -> move to soft-delete Trash
-                    let _ = store.soft_delete_account(&acct.id);
-                    self.status_toast = Some(format!(
-                        "Removed 2FA '{}' (moved to Trash)",
-                        acct.service
-                    ));
-                } else {
-                    // Account also has a password -> clear only the 2FA secret, keep login intact
-                    let _ = store.update_account(
-                        &acct.id,
-                        AccountUpdate {
-                            service: acct.service.clone(),
-                            username: acct.username,
-                            password: acct.password,
-                            url: acct.url,
-                            totp_secret: String::new(),
-                            notes: acct.notes,
-                            tags: acct.tags,
-                        },
-                    );
-                    self.status_toast = Some(format!(
-                        "Removed 2FA code from '{}' (login password kept)",
-                        acct.service
-                    ));
-                }
-                self.refresh_cache();
-                self.maybe_auto_sync_cloud();
-            }
+            self.pending_confirm = Some(PendingConfirmAction::RemoveTotp(acct));
         }
     }
 
@@ -1651,23 +1776,16 @@ impl RichVaultApp {
                     .color(TEXT_MUTED),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let trash_total = self.trash_entries.len() + self.trash_accounts.len();
                 if ui
                     .add_enabled(
-                        !self.trash_entries.is_empty() || !self.trash_accounts.is_empty(),
+                        trash_total > 0,
                         egui::Button::new(RichText::new("Empty Trash").color(ACCENT_RED)),
                     )
                     .clicked()
                 {
-                    if let Some(store) = &self.store {
-                        let mut purged = store.empty_trash().unwrap_or(0);
-                        for acct in &self.trash_accounts {
-                            if store.purge_account(&acct.id).is_ok() {
-                                purged += 1;
-                            }
-                        }
-                        self.status_toast = Some(format!("Permanently purged {purged} item(s)"));
-                        self.refresh_cache();
-                    }
+                    self.pending_confirm =
+                        Some(PendingConfirmAction::EmptyTrash { count: trash_total });
                 }
             });
         });
@@ -1679,9 +1797,9 @@ impl RichVaultApp {
         }
 
         let mut restore_id: Option<String> = None;
-        let mut purge_id: Option<String> = None;
+        let mut purge_secret: Option<(String, String)> = None;
         let mut restore_acct_id: Option<String> = None;
-        let mut purge_acct_id: Option<String> = None;
+        let mut purge_acct: Option<(String, String)> = None;
 
         egui::Grid::new("trash_table")
             .num_columns(4)
@@ -1704,7 +1822,7 @@ impl RichVaultApp {
                             .small_button(RichText::new("Purge").color(ACCENT_RED))
                             .clicked()
                         {
-                            purge_id = Some(entry.id.clone());
+                            purge_secret = Some((entry.id.clone(), entry.key.clone()));
                         }
                     });
                     ui.end_row();
@@ -1729,7 +1847,7 @@ impl RichVaultApp {
                             .small_button(RichText::new("Purge").color(ACCENT_RED))
                             .clicked()
                         {
-                            purge_acct_id = Some(acct.id.clone());
+                            purge_acct = Some((acct.id.clone(), acct.service.clone()));
                         }
                     });
                     ui.end_row();
@@ -1743,12 +1861,8 @@ impl RichVaultApp {
                 self.refresh_cache();
             }
         }
-        if let Some(id) = purge_id {
-            if let Some(store) = &self.store {
-                let _ = store.purge_entry(&id);
-                self.status_toast = Some("Permanently purged secret".into());
-                self.refresh_cache();
-            }
+        if let Some((id, key)) = purge_secret {
+            self.pending_confirm = Some(PendingConfirmAction::PurgeSecret { id, key });
         }
         if let Some(id) = restore_acct_id {
             if let Some(store) = &self.store {
@@ -1757,12 +1871,8 @@ impl RichVaultApp {
                 self.refresh_cache();
             }
         }
-        if let Some(id) = purge_acct_id {
-            if let Some(store) = &self.store {
-                let _ = store.purge_account(&id);
-                self.status_toast = Some("Permanently purged account".into());
-                self.refresh_cache();
-            }
+        if let Some((id, service)) = purge_acct {
+            self.pending_confirm = Some(PendingConfirmAction::PurgeAccount { id, service });
         }
     }
 }
