@@ -1,0 +1,10 @@
+/target
+/dist
+/.cargo
+**/*.rs.bk
+*.redb
+*.rvbak
+*.dpapi
+lockout.json
+sync-config.json
+.DS_Store

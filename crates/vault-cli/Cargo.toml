@@ -1,0 +1,15 @@
+[package]
+name = "vault-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rv"
+path = "src/main.rs"
+
+[dependencies]
+rpassword = "7.3"
+vault-guard.workspace = true
+vault-store.workspace = true
+zeroize.workspace = true
